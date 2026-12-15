@@ -397,21 +397,19 @@ static void init_log_write()
 
 int set_log_path(const char *path)
 {
-    char tmp_path[PATH_MAX];
+    char *new_path = NULL;
+    char *new_dir = NULL;
+    const char *new_base = NULL;
 
-    if (log_path) {
-        free((void *)log_path);
-        log_path = NULL;
-
-        free((void *)log_dir);
-        log_dir = NULL;
-    }
-
+    /*
+     * Build and check the new path before touching the current one, so a
+     * rejected path leaves the existing log destination working.
+     */
     if (path && path[0]) {
         size_t len = strlen(path);
         char *slash;
 
-        if (len >= sizeof(tmp_path))
+        if (len >= PATH_MAX)
             return -1;
 
         if (strstr(path, "..") ||
@@ -423,48 +421,40 @@ int set_log_path(const char *path)
         if (path[len - 1] == '/')
             return -1;
 
-        strcpy(tmp_path, path);
-
-        log_path = strdup(tmp_path);
-        if (!log_path)
+        new_path = strdup(path);
+        if (!new_path)
             return -1;
 
-        slash = strrchr(log_path, '/');
+        slash = strrchr(new_path, '/');
         if (!slash) {
-            log_base = log_path;
-            log_dir = strdup(".");
+            new_base = new_path;
+            new_dir = strdup(".");
         } else {
-            log_base = slash + 1;
+            new_base = slash + 1;
 
-            if (slash == log_path) {
-                log_dir = strdup("/");
-            } else {
-                log_dir = strndup(log_path, slash - log_path);
-                if (!log_dir) {
-                    free((void *)log_path);
-                    log_path = NULL;
-                    return -1;
-                }
-            }
+            if (slash == new_path)
+                new_dir = strdup("/");
+            else
+                new_dir = strndup(new_path, slash - new_path);
         }
-    } else {
-        log_path = NULL;
-        log_dir = NULL;
+
+        if (!new_dir || access(new_dir, W_OK) < 0) {
+            free(new_dir);
+            free(new_path);
+            return -1;
+        }
     }
+
+    free((void *)log_path);
+    free((void *)log_dir);
+
+    log_path = new_path;
+    log_dir = new_dir;
+    log_base = new_base;
 
     if (!log_path) {
         init_log_write();
         return 0;
-    }
-
-    if (access(log_dir, W_OK) < 0) {
-        free((void *)log_path);
-        log_path = NULL;
-
-        free((void *)log_dir);
-        log_dir = NULL;
-
-        return -1;
     }
 
     log_write = log_to_file;
