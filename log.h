@@ -27,7 +27,7 @@ extern int __log_flags__;
         int __log_pri = LOG_PRI(priority);                  \
                                                             \
         if (__log_pri <= __log_level__)                     \
-            ___log(__FILENAME__, __LINE__, __log_pri, fmt); \
+            ___log(__FILE__, __LINE__, __log_pri, fmt);     \
     } while (0)
 
 #define log_debug(fmt...)     log(LOG_DEBUG, fmt)
