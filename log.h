@@ -22,12 +22,12 @@ extern int __log_flags__;
 #define __FILENAME__ (strrchr(__FILE__, '/') ? strrchr(__FILE__, '/') + 1 : __FILE__)
 
 /* This is useful. The code in the parameter is not executed when the log level is lower than the set value */
-#define log(priority, fmt...)                          \
-    do {                                               \
-        int pri = LOG_PRI(priority);                   \
-                                                       \
-        if (pri <= __log_level__)                      \
-            ___log(__FILENAME__, __LINE__, pri, fmt);  \
+#define log(priority, fmt...)                               \
+    do {                                                    \
+        int __log_pri = LOG_PRI(priority);                  \
+                                                            \
+        if (__log_pri <= __log_level__)                     \
+            ___log(__FILENAME__, __LINE__, __log_pri, fmt); \
     } while (0)
 
 #define log_debug(fmt...)     log(LOG_DEBUG, fmt)
