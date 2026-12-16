@@ -14,7 +14,6 @@
 #include <string.h>
 #include <ctype.h>
 #include <dirent.h>
-#include <libgen.h>
 #include <limits.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -36,7 +35,7 @@ static char ident[32];
 static size_t log_roll_size = LOG_ROLL_DEFAULT_SIZE;
 static int log_roll_count = LOG_ROLL_DEFAULT_COUNT;
 
-static void (*log_write)(int priority, const char *fmt, va_list ap);
+static void (*log_write)(int priority, const char *prefix, const char *fmt, va_list ap);
 
 static const char *prioritynames[] = {
     [LOG_EMERG] = "emerg",
@@ -299,7 +298,7 @@ static void rotate_log(void)
     cleanup_rolled_files();
 }
 
-static void __log_to_file(FILE *fp, int priority, const char *fmt, va_list ap)
+static void __log_to_file(FILE *fp, int priority, const char *prefix, const char *fmt, va_list ap)
 {
     time_t now;
     struct tm tm;
@@ -309,14 +308,14 @@ static void __log_to_file(FILE *fp, int priority, const char *fmt, va_list ap)
     localtime_r(&now, &tm);
     strftime(buf, sizeof(buf), "%Y/%m/%d %H:%M:%S", &tm);
 
-    fprintf(fp, "%s %-5s %s[%d]: ", buf, prioritynames[priority], ident, getpid());
+    fprintf(fp, "%s %-5s %s[%d]: %s", buf, prioritynames[priority], ident, getpid(), prefix);
     vfprintf(fp, fmt, ap);
 
     if (__log_flags__ & LOG_FLAG_LF)
         fputc('\n', fp);
 }
 
-static inline void log_to_file(int priority, const char *fmt, va_list ap)
+static inline void log_to_file(int priority, const char *prefix, const char *fmt, va_list ap)
 {
     FILE *fp;
 
@@ -327,16 +326,21 @@ static inline void log_to_file(int priority, const char *fmt, va_list ap)
     if (!fp)
         return;
 
-    __log_to_file(fp, priority, fmt, ap);
+    __log_to_file(fp, priority, prefix, fmt, ap);
 
     fclose(fp);
 }
 
 void ___log(const char *filename, int line, int priority, const char *fmt, ...)
 {
-    char new_fmt[256];
+    /*
+     * The file:line prefix is passed to the writers separately rather than
+     * spliced into fmt: that way the caller's format string is never
+     * truncated, and a '%' in a file name is never read as a conversion.
+     * Truncating the prefix itself is harmless.
+     */
+    char prefix[256] = "";
     va_list ap;
-    char *dirc = NULL;
 
     priority = LOG_PRI(priority);
 
@@ -345,18 +349,16 @@ void ___log(const char *filename, int line, int priority, const char *fmt, ...)
 
     if (__log_flags__ & LOG_FLAG_FILE || __log_flags__ & LOG_FLAG_PATH) {
         if (!(__log_flags__ & LOG_FLAG_PATH)) {
-            dirc = strdup(filename);
-            filename = basename(dirc);
+            const char *slash = strrchr(filename, '/');
+
+            if (slash)
+                filename = slash + 1;
         }
-        snprintf(new_fmt, sizeof(new_fmt), "(%s:%3d) %s", filename, line, fmt);
-        if (!(__log_flags__ & LOG_FLAG_PATH))
-            free(dirc);
-    } else {
-        snprintf(new_fmt, sizeof(new_fmt), "%s", fmt);
+        snprintf(prefix, sizeof(prefix), "(%s:%3d) ", filename, line);
     }
 
     va_start(ap, fmt);
-    log_write(priority, new_fmt, ap);
+    log_write(priority, prefix, fmt, ap);
     va_end(ap);
 }
 
@@ -374,14 +376,43 @@ void set_log_ident(const char *val)
     openlog(ident, LOG_PID, LOG_DAEMON);
 }
 
-static inline void log_to_stdout(int priority, const char *fmt, va_list ap)
+static inline void log_to_stdout(int priority, const char *prefix, const char *fmt, va_list ap)
 {
-    __log_to_file(stdout, priority, fmt, ap);
+    __log_to_file(stdout, priority, prefix, fmt, ap);
 }
 
-static inline void log_to_syslog(int priority, const char *fmt, va_list ap)
+static void log_to_syslog(int priority, const char *prefix, const char *fmt, va_list ap)
 {
-    vsyslog(priority, fmt, ap);
+    char buf[512];
+    char *msg = buf;
+    va_list aq;
+    int n;
+
+    if (!prefix[0]) {
+        vsyslog(priority, fmt, ap);
+        return;
+    }
+
+    /* syslog takes one message, so format it first, then add the prefix */
+    va_copy(aq, ap);
+    n = vsnprintf(buf, sizeof(buf), fmt, aq);
+    va_end(aq);
+
+    if (n < 0)
+        return;
+
+    if ((size_t)n >= sizeof(buf)) {
+        msg = malloc(n + 1);
+        if (msg)
+            vsnprintf(msg, n + 1, fmt, ap);
+        else
+            msg = buf; /* out of memory: log the truncated message */
+    }
+
+    syslog(priority, "%s%s", prefix, msg);
+
+    if (msg != buf)
+        free(msg);
 }
 
 static void init_log_write()
@@ -397,21 +428,19 @@ static void init_log_write()
 
 int set_log_path(const char *path)
 {
-    char tmp_path[PATH_MAX];
+    char *new_path = NULL;
+    char *new_dir = NULL;
+    const char *new_base = NULL;
 
-    if (log_path) {
-        free((void *)log_path);
-        log_path = NULL;
-
-        free((void *)log_dir);
-        log_dir = NULL;
-    }
-
+    /*
+     * Build and check the new path before touching the current one, so a
+     * rejected path leaves the existing log destination working.
+     */
     if (path && path[0]) {
         size_t len = strlen(path);
         char *slash;
 
-        if (len >= sizeof(tmp_path))
+        if (len >= PATH_MAX)
             return -1;
 
         if (strstr(path, "..") ||
@@ -423,48 +452,40 @@ int set_log_path(const char *path)
         if (path[len - 1] == '/')
             return -1;
 
-        strcpy(tmp_path, path);
-
-        log_path = strdup(tmp_path);
-        if (!log_path)
+        new_path = strdup(path);
+        if (!new_path)
             return -1;
 
-        slash = strrchr(log_path, '/');
+        slash = strrchr(new_path, '/');
         if (!slash) {
-            log_base = log_path;
-            log_dir = strdup(".");
+            new_base = new_path;
+            new_dir = strdup(".");
         } else {
-            log_base = slash + 1;
+            new_base = slash + 1;
 
-            if (slash == log_path) {
-                log_dir = strdup("/");
-            } else {
-                log_dir = strndup(log_path, slash - log_path);
-                if (!log_dir) {
-                    free((void *)log_path);
-                    log_path = NULL;
-                    return -1;
-                }
-            }
+            if (slash == new_path)
+                new_dir = strdup("/");
+            else
+                new_dir = strndup(new_path, slash - new_path);
         }
-    } else {
-        log_path = NULL;
-        log_dir = NULL;
+
+        if (!new_dir || access(new_dir, W_OK) < 0) {
+            free(new_dir);
+            free(new_path);
+            return -1;
+        }
     }
+
+    free((void *)log_path);
+    free((void *)log_dir);
+
+    log_path = new_path;
+    log_dir = new_dir;
+    log_base = new_base;
 
     if (!log_path) {
         init_log_write();
         return 0;
-    }
-
-    if (access(log_dir, W_OK) < 0) {
-        free((void *)log_path);
-        log_path = NULL;
-
-        free((void *)log_dir);
-        log_dir = NULL;
-
-        return -1;
     }
 
     log_write = log_to_file;
