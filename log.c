@@ -508,7 +508,7 @@ void set_log_roll_size(size_t size)
 
 void set_log_roll_count(int count)
 {
-    log_roll_count = count > 0 ? count : LOG_ROLL_DEFAULT_COUNT;
+    log_roll_count = count >= 0 ? count : LOG_ROLL_DEFAULT_COUNT;
 }
 
 static void __attribute__((constructor)) init()

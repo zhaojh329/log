@@ -52,7 +52,10 @@ int set_log_path(const char *path);
 /* Set max file size in bytes. 0 disables log rolling. Default is 100KB. */
 void set_log_roll_size(size_t size);
 
-/* Set max number of rolled files to keep. Default is 10. */
+/*
+ * Set max number of rolled files to keep. 0 keeps all of them (no limit).
+ * A negative count restores the default, which is 10.
+ */
 void set_log_roll_count(int count);
 
 #endif
