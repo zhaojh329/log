@@ -134,7 +134,7 @@ static bool should_roll()
     if (stat(log_path, &st) < 0)
         return false;
 
-    return st.st_size >= log_roll_size;
+    return st.st_size >= 0 && (size_t)st.st_size >= log_roll_size;
 }
 
 static void cleanup_rolled_files()
@@ -156,11 +156,13 @@ static void cleanup_rolled_files()
         char fullpath[PATH_MAX];
         struct stat st;
         unsigned int seq;
+        int n;
 
         if (!parse_rolled_seq(entry->d_name, strlen(log_base), &seq))
             continue;
 
-        if (snprintf(fullpath, sizeof(fullpath), "%s/%s", log_dir, entry->d_name) >= sizeof(fullpath))
+        n = snprintf(fullpath, sizeof(fullpath), "%s/%s", log_dir, entry->d_name);
+        if (n < 0 || (size_t)n >= sizeof(fullpath))
             continue;
 
         if (stat(fullpath, &st) < 0 || !S_ISREG(st.st_mode))
@@ -270,6 +272,7 @@ static void rotate_log(void)
     unsigned int seq;
     struct tm tm;
     time_t now;
+    int n;
 
     now = time(NULL);
     localtime_r(&now, &tm);
@@ -284,7 +287,8 @@ static void rotate_log(void)
     else
         snprintf(seq_buf, sizeof(seq_buf), "%u", seq);
 
-    if (snprintf(rolled_path, sizeof(rolled_path), "%s.%s.%s", log_path, seq_buf, ts) >= sizeof(rolled_path))
+    n = snprintf(rolled_path, sizeof(rolled_path), "%s.%s.%s", log_path, seq_buf, ts);
+    if (n < 0 || (size_t)n >= sizeof(rolled_path))
         return;
 
     if (!copy_log_to_roll(rolled_path))
