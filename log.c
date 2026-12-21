@@ -317,6 +317,8 @@ static void __log_to_file(FILE *fp, int priority, const char *prefix, const char
 
 static inline void log_to_file(int priority, const char *prefix, const char *fmt, va_list ap)
 {
+    /* rolling and fopen() change errno: keep the caller's value for %m */
+    int saved_errno = errno;
     FILE *fp;
 
     if (should_roll())
@@ -326,6 +328,7 @@ static inline void log_to_file(int priority, const char *prefix, const char *fmt
     if (!fp)
         return;
 
+    errno = saved_errno;
     __log_to_file(fp, priority, prefix, fmt, ap);
 
     fclose(fp);
@@ -340,6 +343,7 @@ void ___log(const char *filename, int line, int priority, const char *fmt, ...)
      * Truncating the prefix itself is harmless.
      */
     char prefix[256] = "";
+    int saved_errno = errno;
     va_list ap;
 
     priority = LOG_PRI(priority);
@@ -356,6 +360,9 @@ void ___log(const char *filename, int line, int priority, const char *fmt, ...)
         }
         snprintf(prefix, sizeof(prefix), "(%s:%3d) ", filename, line);
     }
+
+    /* building the prefix must not change what %m prints */
+    errno = saved_errno;
 
     va_start(ap, fmt);
     log_write(priority, prefix, fmt, ap);
