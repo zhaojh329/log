@@ -5,6 +5,8 @@
 
 #include <linux/limits.h>
 #include <sys/stat.h>
+#include <sys/file.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <time.h>
 #include <stdio.h>
@@ -34,6 +36,15 @@ static char ident[32];
 
 static size_t log_roll_size = LOG_ROLL_DEFAULT_SIZE;
 static int log_roll_count = LOG_ROLL_DEFAULT_COUNT;
+
+/*
+ * The log file is kept open between messages. log_lock serialises this
+ * process's threads; flock() on the file serialises processes.
+ */
+static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
+static FILE *log_fp;
+static pid_t log_fp_pid;        /* process that opened log_fp */
+static time_t log_fp_checked;   /* last time log_fp was matched against log_path */
 
 static void (*log_write)(int priority, const char *prefix, const char *fmt, va_list ap);
 
@@ -124,14 +135,14 @@ static unsigned int find_next_roll_seq(void)
     return max_seq + 1;
 }
 
-static bool should_roll()
+static bool should_roll(int fd)
 {
     struct stat st;
 
     if (log_roll_size == 0)
         return false;
 
-    if (stat(log_path, &st) < 0)
+    if (fstat(fd, &st) < 0)
         return false;
 
     return st.st_size >= 0 && (size_t)st.st_size >= log_roll_size;
@@ -264,7 +275,8 @@ out:
     return ok;
 }
 
-static void rotate_log(void)
+/* Called with the file locked; fd is the open log file, which is the one at log_path */
+static void rotate_log(int fd)
 {
     char rolled_path[PATH_MAX];
     char seq_buf[16];
@@ -294,7 +306,7 @@ static void rotate_log(void)
     if (!copy_log_to_roll(rolled_path))
         return;
 
-    if (truncate(log_path, 0)) {
+    if (ftruncate(fd, 0)) {
         unlink(rolled_path);
         return;
     }
@@ -319,23 +331,109 @@ static void __log_to_file(FILE *fp, int priority, const char *prefix, const char
         fputc('\n', fp);
 }
 
-static inline void log_to_file(int priority, const char *prefix, const char *fmt, va_list ap)
+static void close_log_file(void)
 {
-    /* rolling and fopen() change errno: keep the caller's value for %m */
+    if (log_fp) {
+        fclose(log_fp);
+        log_fp = NULL;
+    }
+}
+
+static bool open_log_file(void)
+{
+    int fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+
+    if (fd < 0)
+        return false;
+
+    log_fp = fdopen(fd, "a");
+    if (!log_fp) {
+        close(fd);
+        return false;
+    }
+
+    log_fp_pid = getpid();
+    log_fp_checked = time(NULL);
+
+    return true;
+}
+
+/* Is log_fp still the file at log_path, or was it renamed or deleted? */
+static bool log_file_is_current(void)
+{
+    struct stat fd_st, path_st;
+
+    if (fstat(fileno(log_fp), &fd_st) < 0 || stat(log_path, &path_st) < 0)
+        return false;
+
+    return fd_st.st_dev == path_st.st_dev && fd_st.st_ino == path_st.st_ino;
+}
+
+static void log_to_file(int priority, const char *prefix, const char *fmt, va_list ap)
+{
+    /* the bookkeeping below changes errno: keep the caller's value for %m */
     int saved_errno = errno;
-    FILE *fp;
+    bool locked = false;
+    time_t now;
+    int fd;
 
-    if (should_roll())
-        rotate_log();
+    pthread_mutex_lock(&log_lock);
 
-    fp = fopen(log_path, "a");
-    if (!fp)
-        return;
+    /* another thread may have switched away from file logging meanwhile */
+    if (!log_path)
+        goto out;
+
+    if (log_fp) {
+        now = time(NULL);
+
+        /*
+         * Reopen in a forked child: flock() locks belong to the open file,
+         * which the child shares with its parent, so they would not exclude
+         * each other. Once a second, also check that the file was not
+         * renamed or deleted under us (e.g. by logrotate).
+         */
+        if (log_fp_pid != getpid()) {
+            close_log_file();
+        } else if (now != log_fp_checked) {
+            log_fp_checked = now;
+            if (!log_file_is_current())
+                close_log_file();
+        }
+    }
+
+    if (!log_fp && !open_log_file())
+        goto out;
+
+    fd = fileno(log_fp);
+
+    /*
+     * Rolling copies the file and then truncates it in place (so tail -f
+     * keeps working). Hold the file lock across the size check, the roll
+     * and the write so no other process can write between the copy and
+     * the truncate, or roll at the same time. Without rolling there is
+     * nothing to protect: O_APPEND writes do not overwrite each other.
+     */
+    if (log_roll_size) {
+        int ret;
+
+        while ((ret = flock(fd, LOCK_EX)) < 0 && errno == EINTR)
+            ;
+        locked = !ret;
+
+        if (should_roll(fd) && log_file_is_current())
+            rotate_log(fd);
+    }
 
     errno = saved_errno;
-    __log_to_file(fp, priority, prefix, fmt, ap);
+    __log_to_file(log_fp, priority, prefix, fmt, ap);
+    fflush(log_fp);
 
-    fclose(fp);
+    if (locked)
+        flock(fd, LOCK_UN);
+
+out:
+    pthread_mutex_unlock(&log_lock);
+    errno = saved_errno;
 }
 
 void ___log(const char *filename, int line, int priority, const char *fmt, ...)
@@ -487,12 +585,18 @@ int set_log_path(const char *path)
         }
     }
 
+    pthread_mutex_lock(&log_lock);
+
+    close_log_file();
+
     free((void *)log_path);
     free((void *)log_dir);
 
     log_path = new_path;
     log_dir = new_dir;
     log_base = new_base;
+
+    pthread_mutex_unlock(&log_lock);
 
     if (!log_path) {
         init_log_write();
@@ -522,6 +626,17 @@ void set_log_roll_count(int count)
     log_roll_count = count >= 0 ? count : LOG_ROLL_DEFAULT_COUNT;
 }
 
+/* Don't let fork() hand the child a log_lock that another thread holds */
+static void log_atfork_prepare(void)
+{
+    pthread_mutex_lock(&log_lock);
+}
+
+static void log_atfork_release(void)
+{
+    pthread_mutex_unlock(&log_lock);
+}
+
 static void __attribute__((constructor)) init()
 {
     static char line[64];
@@ -545,6 +660,8 @@ static void __attribute__((constructor)) init()
     }
 
     snprintf(ident, sizeof(ident), "%s", p);
+
+    pthread_atfork(log_atfork_prepare, log_atfork_release, log_atfork_release);
 
     init_log_write();
 }
