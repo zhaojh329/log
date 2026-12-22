@@ -46,7 +46,11 @@ static inline void set_log_level(int level)
 void set_log_ident(const char *val);
 void set_log_flags(int flags);
 
-/* Set log file path. Returns 0 on success, -1 on failure. */
+/*
+ * Set log file path. Returns 0 on success, -1 on failure. A NULL or empty
+ * path goes back to stdout/syslog. Rejected: a ".." component, a path ending
+ * in '/', a file name of "." or "..", and a directory that isn't writable.
+ */
 int set_log_path(const char *path);
 
 /* Set max file size in bytes. 0 disables log rolling. Default is 100KB. */

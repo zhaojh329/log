@@ -566,6 +566,29 @@ static void init_log_write()
     }
 }
 
+/*
+ * Reject a ".." component anywhere in the path, and a file name that is
+ * empty (trailing '/'), "." or "..", since rolling needs a real file name.
+ * Names that merely contain dots, such as ".app.log" or "app..log", and
+ * "." or empty components ("./app.log", "dir//app.log") are fine.
+ */
+static bool log_path_valid(const char *path)
+{
+    const char *p = path;
+
+    while (1) {
+        size_t n = strcspn(p, "/");
+
+        if (n == 2 && p[0] == '.' && p[1] == '.')
+            return false;
+
+        if (!p[n]) /* last component: the file name */
+            return n > 0 && !(n == 1 && p[0] == '.');
+
+        p += n + 1;
+    }
+}
+
 int set_log_path(const char *path)
 {
     char *new_path = NULL;
@@ -583,13 +606,7 @@ int set_log_path(const char *path)
         if (len >= PATH_MAX)
             return -1;
 
-        if (strstr(path, "..") ||
-            strstr(path, "./") ||
-            strstr(path, "/.") ||
-            strstr(path, "//"))
-            return -1;
-
-        if (path[len - 1] == '/')
+        if (!log_path_valid(path))
             return -1;
 
         new_path = strdup(path);
