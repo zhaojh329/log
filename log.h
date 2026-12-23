@@ -19,7 +19,23 @@ enum {
 extern int __log_level__;
 extern int __log_flags__;
 
+/*
+ * Deprecated: the library no longer uses __FILENAME__. GCC 12+ and clang 9+
+ * have a built-in __FILE_NAME__ that gives the same result at no run-time
+ * cost. It still works, silently, so code built with -Werror keeps building.
+ * Before including this header, define LOG_WARN_DEPRECATED to get a warning
+ * at each use, or LOG_NO_DEPRECATED to drop it. A __FILENAME__ defined by the
+ * including code is left alone.
+ */
+#if !defined(LOG_NO_DEPRECATED) && !defined(__FILENAME__)
+#ifdef LOG_WARN_DEPRECATED
+#define __FILENAME__                                                                        \
+    (_Pragma("GCC warning \"__FILENAME__ is deprecated: use __FILE_NAME__ or strrchr(__FILE__, '/')\"") \
+     (strrchr(__FILE__, '/') ? strrchr(__FILE__, '/') + 1 : __FILE__))
+#else
 #define __FILENAME__ (strrchr(__FILE__, '/') ? strrchr(__FILE__, '/') + 1 : __FILE__)
+#endif
+#endif
 
 /* This is useful. The code in the parameter is not executed when the log level is lower than the set value */
 #define log(priority, fmt...)                               \
