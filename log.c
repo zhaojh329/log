@@ -25,6 +25,9 @@
 #define LOG_ROLL_DEFAULT_SIZE (100 * 1024)
 #define LOG_ROLL_DEFAULT_COUNT 10
 
+/* After a failed roll, wait this many seconds before trying again */
+#define LOG_ROLL_RETRY_INTERVAL 10
+
 int __log_level__ = LOG_INFO;
 int __log_flags__ = LOG_FLAG_LF;
 
@@ -45,6 +48,7 @@ static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *log_fp;
 static pid_t log_fp_pid;        /* process that opened log_fp */
 static time_t log_fp_checked;   /* last time log_fp was matched against log_path */
+static time_t log_roll_retry;   /* after a failed roll: no new attempt before this (monotonic) */
 
 static void (*log_write)(int priority, const char *prefix, const char *fmt, va_list ap);
 
@@ -275,8 +279,11 @@ out:
     return ok;
 }
 
-/* Called with the file locked; fd is the open log file, which is the one at log_path */
-static void rotate_log(int fd)
+/*
+ * Called with the file locked; fd is the open log file, which is the one at
+ * log_path. Returns false if the file could not be rolled.
+ */
+static bool rotate_log(int fd)
 {
     char rolled_path[PATH_MAX];
     char seq_buf[16];
@@ -292,7 +299,7 @@ static void rotate_log(int fd)
 
     seq = find_next_roll_seq();
     if (seq == UINT_MAX)
-        return;
+        return false;
 
     if (seq < 10000)
         snprintf(seq_buf, sizeof(seq_buf), "%04u", seq);
@@ -301,17 +308,19 @@ static void rotate_log(int fd)
 
     n = snprintf(rolled_path, sizeof(rolled_path), "%s.%s.%s", log_path, seq_buf, ts);
     if (n < 0 || (size_t)n >= sizeof(rolled_path))
-        return;
+        return false;
 
     if (!copy_log_to_roll(rolled_path))
-        return;
+        return false;
 
     if (ftruncate(fd, 0)) {
         unlink(rolled_path);
-        return;
+        return false;
     }
 
     cleanup_rolled_files();
+
+    return true;
 }
 
 static void __log_to_file(FILE *fp, int priority, const char *prefix, const char *fmt, va_list ap)
@@ -356,6 +365,20 @@ static bool open_log_file(void)
     log_fp_checked = time(NULL);
 
     return true;
+}
+
+static time_t monotonic_now(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+
+    return ts.tv_sec;
+}
+
+static bool roll_retry_due(void)
+{
+    return !log_roll_retry || monotonic_now() >= log_roll_retry;
 }
 
 /* Is log_fp still the file at log_path, or was it renamed or deleted? */
@@ -420,8 +443,16 @@ static void log_to_file(int priority, const char *prefix, const char *fmt, va_li
             ;
         locked = !ret;
 
-        if (should_roll(fd) && log_file_is_current())
-            rotate_log(fd);
+        if (should_roll(fd) && roll_retry_due() && log_file_is_current()) {
+            /*
+             * If rolling fails (disk full, too many rolled files, a path
+             * too long...), the file stays over the limit and every
+             * message would try again, scanning the log directory each
+             * time. Back off instead.
+             */
+            if (!rotate_log(fd))
+                log_roll_retry = monotonic_now() + LOG_ROLL_RETRY_INTERVAL;
+        }
     }
 
     errno = saved_errno;
@@ -535,6 +566,29 @@ static void init_log_write()
     }
 }
 
+/*
+ * Reject a ".." component anywhere in the path, and a file name that is
+ * empty (trailing '/'), "." or "..", since rolling needs a real file name.
+ * Names that merely contain dots, such as ".app.log" or "app..log", and
+ * "." or empty components ("./app.log", "dir//app.log") are fine.
+ */
+static bool log_path_valid(const char *path)
+{
+    const char *p = path;
+
+    while (1) {
+        size_t n = strcspn(p, "/");
+
+        if (n == 2 && p[0] == '.' && p[1] == '.')
+            return false;
+
+        if (!p[n]) /* last component: the file name */
+            return n > 0 && !(n == 1 && p[0] == '.');
+
+        p += n + 1;
+    }
+}
+
 int set_log_path(const char *path)
 {
     char *new_path = NULL;
@@ -552,13 +606,7 @@ int set_log_path(const char *path)
         if (len >= PATH_MAX)
             return -1;
 
-        if (strstr(path, "..") ||
-            strstr(path, "./") ||
-            strstr(path, "/.") ||
-            strstr(path, "//"))
-            return -1;
-
-        if (path[len - 1] == '/')
+        if (!log_path_valid(path))
             return -1;
 
         new_path = strdup(path);
@@ -588,6 +636,7 @@ int set_log_path(const char *path)
     pthread_mutex_lock(&log_lock);
 
     close_log_file();
+    log_roll_retry = 0;
 
     free((void *)log_path);
     free((void *)log_dir);
