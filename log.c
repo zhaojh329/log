@@ -3,7 +3,6 @@
  * Author: Jianhui Zhao <zhaojh329@gmail.com>
  */
 
-#include <linux/limits.h>
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <pthread.h>
