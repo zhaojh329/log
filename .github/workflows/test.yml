@@ -1,0 +1,38 @@
+name: test
+on: [push, pull_request]
+
+jobs:
+  test:
+    name: ${{ matrix.cc }} ${{ matrix.sanitize || 'plain' }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        sanitize: ['', 'address,undefined', 'thread']
+    steps:
+      - uses: actions/checkout@v4
+      # ThreadSanitizer fails to start with the high mmap ASLR entropy of
+      # recent runner kernels
+      - if: matrix.sanitize == 'thread'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: build
+        run: |
+          flags=""
+          [ -n "${{ matrix.sanitize }}" ] && flags="-fsanitize=${{ matrix.sanitize }} -fno-omit-frame-pointer"
+          cmake -S tests -B build -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_C_FLAGS="$flags"
+          cmake --build build -j
+      - name: test
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ctest --test-dir build --output-on-failure
+
+  # OpenWrt and Alpine use musl libc
+  musl:
+    runs-on: ubuntu-24.04
+    container: alpine:latest
+    steps:
+      - run: apk add --no-cache build-base cmake
+      - uses: actions/checkout@v4
+      - run: cmake -S tests -B build && cmake --build build -j
+      - run: ctest --test-dir build --output-on-failure

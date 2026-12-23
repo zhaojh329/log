@@ -3,7 +3,6 @@
  * Author: Jianhui Zhao <zhaojh329@gmail.com>
  */
 
-#include <linux/limits.h>
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <pthread.h>
@@ -25,8 +24,10 @@
 #define LOG_ROLL_DEFAULT_SIZE (100 * 1024)
 #define LOG_ROLL_DEFAULT_COUNT 10
 
-/* After a failed roll, wait this many seconds before trying again */
+/* After a failed roll, wait this many seconds before trying again (tests use less) */
+#ifndef LOG_ROLL_RETRY_INTERVAL
 #define LOG_ROLL_RETRY_INTERVAL 10
+#endif
 
 int __log_level__ = LOG_INFO;
 int __log_flags__ = LOG_FLAG_LF;
